@@ -35,6 +35,8 @@
 #include <time.h>
 #include <sys/time.h>
 #include "esp_sntp.h"
+#include "esp_heap_caps.h"
+#include "secure_store.h"
 #include "esp_wifi.h"
 #include "esp_idf_version.h"
 
@@ -50,6 +52,7 @@
   #define EAP_DISABLE_TIME_CHECK(b) esp_eap_client_set_disable_time_check(b)
   #define EAP_ENABLE()              esp_wifi_sta_enterprise_enable()
   #define EAP_DISABLE()             esp_wifi_sta_enterprise_disable()
+  #define EAP_SET_TTLS_P2(t)        esp_eap_client_set_ttls_phase2_method(t)
 #else
   #include "esp_wpa2.h"
   #define SNTP_ENABLED()            sntp_enabled()
@@ -61,6 +64,7 @@
   #define EAP_DISABLE_TIME_CHECK(b) esp_wifi_sta_wpa2_ent_set_disable_time_check(b)
   #define EAP_ENABLE()              esp_wifi_sta_wpa2_ent_enable()
   #define EAP_DISABLE()             esp_wifi_sta_wpa2_ent_disable()
+  #define EAP_SET_TTLS_P2(t)        esp_wifi_sta_wpa2_ent_set_ttls_phase2_method(t)
 #endif
 #include "fabgl.h"
 
@@ -136,12 +140,59 @@ struct Config {
   bool     ent     = false;
   String   ssid, psk;
   String   eapId, eapUser, eapPass, eapCA;
+  bool     eapNoVerify = false;   // explicitly accept any RADIUS server certificate
+  uint8_t  ttlsP2 = 0;            // TTLS inner method: 0 MSCHAPv2, 1 PAP, 2 CHAP, 3 MSCHAP
   // system
   String   host    = "vgaclock";
-  String   admin   = "admin";
+  String   newAdmin;                // set only while saving a new admin password
 } cfg;
 
 Preferences prefs;
+
+bool secretsOK = true;
+
+// Wi-Fi passwords: AES-256-GCM in their own NVS namespace. Admin password: salted PBKDF2 hash only.
+void saveSecrets() {
+  Preferences sp;
+  sp.begin(sec::NS, false);
+  bool ok = sec::putSecret(sp, "psk", cfg.psk) && sec::putSecret(sp, "eappass", cfg.eapPass);
+  if (cfg.newAdmin.length()) {
+    sec::setAdminPassword(sp, cfg.newAdmin, false);
+    cfg.newAdmin.clear();
+  }
+  sp.end();
+  if (!ok) Serial.println("Storing encrypted secrets FAILED");
+}
+
+void loadSecrets() {
+  sec::initKey();
+  Preferences sp;
+  sp.begin(sec::NS, false);
+
+  // migrate clear-text values written by earlier firmware, then delete them
+  prefs.begin("vgaclock", false);
+  bool migrated = false;
+  if (prefs.isKey("psk"))     { sec::putSecret(sp, "psk", prefs.getString("psk", ""));         prefs.remove("psk");     migrated = true; }
+  if (prefs.isKey("eappass")) { sec::putSecret(sp, "eappass", prefs.getString("eappass", "")); prefs.remove("eappass"); migrated = true; }
+  if (prefs.isKey("admin"))   {
+    String a = prefs.getString("admin", "admin");
+    sec::setAdminPassword(sp, a, a == "admin");
+    prefs.remove("admin");
+    migrated = true;
+  }
+  prefs.end();
+  if (migrated) Serial.println("Migrated clear-text passwords to encrypted/hashed storage");
+
+  sec::loadAdmin(sp);
+  if (!sec::gAdmValid) sec::setAdminPassword(sp, "admin", true);    // first boot: default admin / admin
+
+  bool ok1, ok2;
+  cfg.psk     = sec::getSecret(sp, "psk", &ok1);
+  cfg.eapPass = sec::getSecret(sp, "eappass", &ok2);
+  secretsOK = ok1 && ok2;
+  if (!secretsOK) Serial.println("Could not decrypt stored Wi-Fi password(s): re-enter them in the web UI");
+  sp.end();
+}
 
 void loadConfig() {
   prefs.begin("vgaclock", true);
@@ -169,18 +220,18 @@ void loadConfig() {
   cfg.scl     = prefs.getChar("scl", cfg.scl);
   cfg.ent     = prefs.getBool("ent", cfg.ent);
   cfg.ssid    = prefs.getString("ssid", "");
-  cfg.psk     = prefs.getString("psk", "");
   cfg.eapId   = prefs.getString("eapid", "");
   cfg.eapUser = prefs.getString("eapuser", "");
-  cfg.eapPass = prefs.getString("eappass", "");
   size_t n = prefs.getBytesLength("eapca");          // stored as blob: PEM chains can exceed the 4000-byte NVS string limit
   if (n) {
     char *b = (char *)malloc(n + 1);
     if (b) { prefs.getBytes("eapca", b, n); b[n] = 0; cfg.eapCA = b; free(b); }
   }
+  cfg.ttlsP2   = prefs.getUChar("ttlsp2", 0) & 3;
+  cfg.eapNoVerify = prefs.isKey("eapnov") ? prefs.getBool("eapnov", false) : (cfg.ent && !cfg.eapCA.length());
   cfg.host    = prefs.getString("host", cfg.host);
-  cfg.admin   = prefs.getString("admin", cfg.admin);
   prefs.end();
+  loadSecrets();
 }
 
 void saveConfig() {
@@ -206,16 +257,16 @@ void saveConfig() {
   prefs.putChar("sda", cfg.sda);
   prefs.putChar("scl", cfg.scl);
   prefs.putBool("ent", cfg.ent);
+  prefs.putBool("eapnov", cfg.eapNoVerify);
+  prefs.putUChar("ttlsp2", cfg.ttlsP2);
   prefs.putString("ssid", cfg.ssid);
-  prefs.putString("psk", cfg.psk);
   prefs.putString("eapid", cfg.eapId);
   prefs.putString("eapuser", cfg.eapUser);
-  prefs.putString("eappass", cfg.eapPass);
   if (cfg.eapCA.length()) prefs.putBytes("eapca", cfg.eapCA.c_str(), cfg.eapCA.length());
   else prefs.remove("eapca");
   prefs.putString("host", cfg.host);
-  prefs.putString("admin", cfg.admin);
   prefs.end();
+  saveSecrets();
 }
 
 // ------------------------------------------------------------------ globals
@@ -299,8 +350,25 @@ void setupColors() {
 }
 
 // ------------------------------------------------------------------ video
+// WPA2-Enterprise needs ~45 KB for the PEAP/TTLS handshake, including two contiguous ~16.7 KB TLS
+// record buffers (Arduino's mbedTLS has no dynamic buffers). A 2 bpp frame buffer above ~100 KB
+// (800x600 and up) leaves too little, so with Enterprise those modes fall back to 1 bpp.
+static bool enterpriseLimitsBpp(const Config &c) {
+  int w = 0, h = 0;
+  sscanf(RES[c.res].name, "%dx%d", &w, &h);
+  return c.ent && (long)w * h / 4 > 100000L;
+}
+
 static uint8_t neededBpp(const Config &c) {
+  if (enterpriseLimitsBpp(c)) return 1;
   return (RES[c.res].allow2bpp && (c.mode == MODE_ANALOG || c.ghost)) ? 2 : 1;
+}
+
+// Two blocks reserved before the frame buffer is allocated and released right before the
+// Enterprise login, so mbedTLS finds contiguous memory for its record buffers.
+static void *tlsReserve[2] = { nullptr, nullptr };
+static void releaseTlsReserve() {
+  for (auto &p : tlsReserve) if (p) { free(p); p = nullptr; }
 }
 
 void computeAspect() {
@@ -699,6 +767,10 @@ void applyTime() {
 
 // ------------------------------------------------------------------ Wi-Fi
 const char *wifiReasonText(uint8_t r) {
+  // WPA2-Enterprise: the stack reports a RADIUS reject, wrong realm or failed certificate check with
+  // the same codes as a wrong PSK, so don't claim "wrong password" there.
+  if (cfg.ent && (r == 2 || r == 15 || r == 23 || r == 202 || r == 204))
+    return "802.1X login rejected (check user@realm, password, CA / validation)";
   switch (r) {
     case 2:   return "auth expired (wrong password?)";
     case 15:  return "4-way handshake timeout (wrong password)";
@@ -708,6 +780,7 @@ const char *wifiReasonText(uint8_t r) {
     case 203: return "association failed (AP refused / MAC filter?)";
     case 204: return "handshake timeout (wrong password?)";
     case 205: return "connection failed";
+    case 250: return "no CA certificate configured (or tick 'Don't validate')";
     case 200: return "beacon timeout (weak signal)";
     default: {
       static char b[24];
@@ -757,13 +830,85 @@ void scanForConfiguredSsid() {
   Serial.println("Scan: " + wifiScanInfo);
 }
 
-void startAP() {
-  if (apActive) return;
-  WiFi.mode(cfg.ssid.length() ? WIFI_AP_STA : WIFI_AP);
-  WiFi.softAP(apSsid.c_str(), AP_PASS);
-  apActive = true;
-  Serial.printf("AP %s started\n", apSsid.c_str());
+// ---- Wi-Fi state machine
+// While the setup AP is up, the station must NOT keep trying to connect: every attempt makes the
+// radio scan other channels and drops whoever is connected to the AP. So the AP runs in AP-only
+// mode, and the configured network is only probed now and then, and only while nobody uses the AP.
+enum WifiState { WS_CONNECTING, WS_UP, WS_AP, WS_AP_PROBE };
+WifiState wifiState = WS_CONNECTING;
+uint32_t  stateSince = 0, apLastClient = 0;
+static const uint32_t STA_TIMEOUT   = 45000;    // initial / lost connection: try this long, then AP
+static const uint32_t PROBE_EVERY   = 180000;   // AP idle: probe the configured network every 3 min
+static const uint32_t PROBE_TIME    = 25000;    // length of one probe
+static const uint32_t CLIENT_QUIET  = 600000;   // no probes until 10 min after the last AP client left
+
+void staConnect() {                       // apply credentials and start one connection attempt
+  if (cfg.ent && !cfg.eapNoVerify && !cfg.eapCA.length()) {
+    Serial.println("WPA2-Enterprise: no CA certificate and validation not disabled - not connecting");
+    wifiReason = 250;
+    return;
+  }
+  if (cfg.ent) {
+    const String &id = cfg.eapId.length() ? cfg.eapId : cfg.eapUser;
+    EAP_SET_IDENTITY((const unsigned char *)id.c_str(), id.length());
+    EAP_SET_USERNAME((const unsigned char *)cfg.eapUser.c_str(), cfg.eapUser.length());
+    EAP_SET_PASSWORD((const unsigned char *)cfg.eapPass.c_str(), cfg.eapPass.length());
+    static const esp_eap_ttls_phase2_types P2[4] = { ESP_EAP_TTLS_PHASE2_MSCHAPV2, ESP_EAP_TTLS_PHASE2_PAP,
+                                                    ESP_EAP_TTLS_PHASE2_CHAP, ESP_EAP_TTLS_PHASE2_MSCHAP };
+    EAP_SET_TTLS_P2(P2[cfg.ttlsP2 & 3]);         // used only if the server picks TTLS (PEAP is always MSCHAPv2)
+    if (!cfg.eapNoVerify && cfg.eapCA.length()) {
+      // buffer must stay valid: cfg.eapCA is only replaced together with a reboot
+      EAP_SET_CA_CERT((const unsigned char *)cfg.eapCA.c_str(), cfg.eapCA.length() + 1);
+      EAP_DISABLE_TIME_CHECK(true);   // no valid clock yet at boot
+    }
+    EAP_ENABLE();
+    releaseTlsReserve();                         // contiguous room for the TLS record buffers
+    Serial.printf("  heap before 802.1X login: free %u, largest block %u (TLS needs 2 x ~16.7 KB)\n",
+                  (unsigned)ESP.getFreeHeap(), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+    WiFi.begin(cfg.ssid.c_str());
+  } else {
+    EAP_DISABLE();
+    WiFi.begin(cfg.ssid.c_str(), cfg.psk.length() ? cfg.psk.c_str() : nullptr);
+  }
 }
+
+void enterApOnly() {
+  WiFi.disconnect(false, false);          // abort any station attempt
+  WiFi.mode(WIFI_AP);                     // station off: the radio stays on the AP channel
+  if (!apActive) {
+    WiFi.softAP(apSsid.c_str(), AP_PASS);
+    apActive = true;
+    Serial.printf("AP %s started (station off)\n", apSsid.c_str());
+  }
+  wifiState = WS_AP;
+  stateSince = millis();
+}
+
+// Describes the credentials without revealing the password: length plus the first 4 bytes of its SHA-256.
+// Check on a PC with:  printf '%s' 'yourpassword' | sha256sum   (compare the first 8 hex digits)
+String credentialInfo() {
+  const String &pw = cfg.ent ? cfg.eapPass : cfg.psk;
+  uint8_t h[32];
+  sec::sha256(pw.c_str(), pw.length(), h);
+  String s;
+  if (cfg.ent) {
+    s = "outer identity \"" + (cfg.eapId.length() ? cfg.eapId : cfg.eapUser) + "\", username \"" + cfg.eapUser + "\", ";
+    if (cfg.eapUser.indexOf('@') < 0) s += "(no @realm!) ";
+  }
+  s += "password " + String(pw.length()) + " chars, sha256 " + sec::toHex(h, 4) + "...";
+  if (cfg.ent) s += cfg.eapNoVerify ? ", server cert NOT validated" : ", CA certificate set";
+  return s;
+}
+
+void startProbe() {
+  Serial.println("AP idle: probing configured Wi-Fi");
+  WiFi.mode(WIFI_AP_STA);
+  staConnect();
+  wifiState = WS_AP_PROBE;
+  stateSince = millis();
+}
+
+void startAP() { enterApOnly(); }
 
 void startWiFi() {
   uint8_t mac[6];
@@ -786,51 +931,68 @@ void startWiFi() {
   esp_wifi_set_country(&country);
   lastStaUp = lastRetry = millis();
 
-  if (!cfg.ssid.length()) { startAP(); return; }
+  if (!cfg.ssid.length()) { enterApOnly(); return; }
 
   WiFi.onEvent([](WiFiEvent_t, WiFiEventInfo_t info) {
     wifiReason = info.wifi_sta_disconnected.reason ? info.wifi_sta_disconnected.reason : 1;
-    Serial.printf("Wi-Fi disconnected, reason %u: %s\n", wifiReason, wifiReasonText(wifiReason));
+    Serial.printf("Wi-Fi disconnected, reason %u: %s  [heap free %u, largest block %u, lowest since boot %u]\n",
+                  wifiReason, wifiReasonText(wifiReason), (unsigned)ESP.getFreeHeap(),
+                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT), (unsigned)ESP.getMinFreeHeap());
   }, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
   WiFi.onEvent([](WiFiEvent_t, WiFiEventInfo_t) { wifiReason = 0; }, ARDUINO_EVENT_WIFI_STA_GOT_IP);
 
   scanForConfiguredSsid();
-  Serial.printf("Connecting to \"%s\" (%s, password length %u)\n", cfg.ssid.c_str(),
-                cfg.ent ? "WPA2-Enterprise" : "WPA/WPA2-Personal", cfg.ent ? cfg.eapPass.length() : cfg.psk.length());
+  Serial.printf("Connecting to \"%s\" (%s)\n", cfg.ssid.c_str(), cfg.ent ? "WPA2-Enterprise" : "WPA/WPA2-Personal");
+  Serial.println("  " + credentialInfo());
 
-  if (cfg.ent) {
-    const String &id = cfg.eapId.length() ? cfg.eapId : cfg.eapUser;
-    EAP_SET_IDENTITY((const unsigned char *)id.c_str(), id.length());
-    EAP_SET_USERNAME((const unsigned char *)cfg.eapUser.c_str(), cfg.eapUser.length());
-    EAP_SET_PASSWORD((const unsigned char *)cfg.eapPass.c_str(), cfg.eapPass.length());
-    if (cfg.eapCA.length()) {
-      // buffer must stay valid: cfg.eapCA is only replaced together with a reboot
-      EAP_SET_CA_CERT((const unsigned char *)cfg.eapCA.c_str(), cfg.eapCA.length() + 1);
-      EAP_DISABLE_TIME_CHECK(true);   // no valid clock yet at boot
-    }
-    EAP_ENABLE();
-    WiFi.begin(cfg.ssid.c_str());
-  } else {
-    EAP_DISABLE();
-    WiFi.begin(cfg.ssid.c_str(), cfg.psk.length() ? cfg.psk.c_str() : nullptr);
-  }
+  staConnect();
+  wifiState = WS_CONNECTING;
+  stateSince = lastRetry = millis();
 }
 
 void wifiTick() {
   uint32_t now = millis();
   bool up = WiFi.status() == WL_CONNECTED;
-  if (up) {
-    lastStaUp = now;
-    if (!staUp) { staUp = true; connectedAt = now; Serial.println("Wi-Fi up: " + WiFi.localIP().toString()); }
-  } else if (staUp) staUp = false;
+  if (up && !staUp) { staUp = true; connectedAt = now; Serial.println("Wi-Fi up: " + WiFi.localIP().toString()); }
+  if (!up && staUp) staUp = false;
+  if (!cfg.ssid.length()) return;                       // nothing configured: AP only
 
-  if (!cfg.ssid.length()) return;
-  if (!up && now - lastRetry > (apActive ? 60000UL : 30000UL)) { lastRetry = now; WiFi.reconnect(); }
-  if (!up && !apActive && now - lastStaUp > 45000UL) startAP();
-  if (up && apActive && now - connectedAt > 60000UL && WiFi.softAPgetStationNum() == 0) {
-    WiFi.softAPdisconnect(true);
-    WiFi.mode(WIFI_STA);
-    apActive = false;
+  int clients = apActive ? WiFi.softAPgetStationNum() : 0;
+  if (clients) apLastClient = now;
+
+  switch (wifiState) {
+    case WS_CONNECTING:                                   // station only, no AP to disturb
+      if (up) { wifiState = WS_UP; break; }
+      if (now - stateSince > STA_TIMEOUT) { enterApOnly(); break; }
+      if (now - lastRetry > 20000) { lastRetry = now; WiFi.reconnect(); }
+      break;
+
+    case WS_UP:
+      if (!up) {                                          // connection lost
+        if (apActive) enterApOnly();
+        else { wifiState = WS_CONNECTING; stateSince = lastRetry = now; WiFi.reconnect(); }
+        break;
+      }
+      if (apActive && now - connectedAt > 60000 && clients == 0) {   // AP no longer needed
+        WiFi.softAPdisconnect(true);
+        WiFi.mode(WIFI_STA);
+        apActive = false;
+        Serial.println("AP stopped");
+      }
+      break;
+
+    case WS_AP:
+      if (clients == 0 && now - stateSince > PROBE_EVERY && (!apLastClient || now - apLastClient > CLIENT_QUIET))
+        startProbe();
+      break;
+
+    case WS_AP_PROBE:
+      if (up) { wifiState = WS_UP; break; }
+      if (clients || now - stateSince > PROBE_TIME) {
+        Serial.println(clients ? "AP client joined: probe aborted" : "Probe failed, back to AP only");
+        enterApOnly();
+      }
+      break;
   }
 }
 
@@ -856,7 +1018,7 @@ static String hexColor(uint32_t c) { char b[8]; snprintf(b, sizeof(b), "#%06x", 
 static void jEnd(String &j) { if (j.endsWith(",")) j.remove(j.length() - 1); j += '}'; }
 
 bool auth() {
-  if (server.authenticate(ADMIN_USR, cfg.admin.c_str())) return true;
+  if (sec::checkBasicAuth(server.header("Authorization"), ADMIN_USR)) return true;
   server.requestAuthentication(BASIC_AUTH, "VGA Clock");
   return false;
 }
@@ -877,8 +1039,10 @@ void handleConfig() {
   jS(j, "tz", cfg.tz); jB(j, "ntp", cfg.ntpOn); jS(j, "ntp1", cfg.ntp1); jS(j, "ntp2", cfg.ntp2);
   jB(j, "rtc", cfg.rtcOn); jN(j, "rtct", cfg.rtcType); jN(j, "sda", cfg.sda); jN(j, "scl", cfg.scl);
   jB(j, "ent", cfg.ent); jS(j, "ssid", cfg.ssid);
+  jB(j, "eapnov", cfg.eapNoVerify); jN(j, "ttlsp2", cfg.ttlsP2);
   jS(j, "eapid", cfg.eapId); jS(j, "eapuser", cfg.eapUser); jS(j, "eapca", cfg.eapCA);
   jS(j, "host", cfg.host);
+  jB(j, "hwkeySup", sec::hwKeySupported()); jB(j, "hwkey", sec::gKeySrc == 1);
   jEnd(j);
   server.send(200, "application/json", j);
 }
@@ -894,14 +1058,27 @@ void handleStatus() {
   String j = "{";
   jS(j, "time", timeValid() ? String(tb) : String("not set"));
   jS(j, "src", timeSrc);
-  jS(j, "wifi", up ? "connected to " + WiFi.SSID()
-                   : (String(apActive ? "setup AP active, " : "") + "not connected" +
-                      (wifiReason ? String(": ") + wifiReasonText(wifiReason) : String(""))));
+  String ws;
+  if (up) ws = "connected to " + WiFi.SSID();
+  else if (wifiState == WS_AP) {
+    long next = (long)PROBE_EVERY - (long)(millis() - stateSince);
+    if (apLastClient && (long)(CLIENT_QUIET - (millis() - apLastClient)) > next) next = CLIENT_QUIET - (millis() - apLastClient);
+    ws = cfg.ssid.length() ? "setup AP, station off; next try in " + String(max(0L, next / 1000)) + " s (paused while you are connected)"
+                           : String("setup AP (no network configured)");
+  } else if (wifiState == WS_AP_PROBE) ws = "setup AP, trying \"" + cfg.ssid + "\" now";
+  else ws = "connecting to \"" + cfg.ssid + "\"";
+  if (!up && wifiReason) ws += String("; last failure: ") + wifiReasonText(wifiReason);
+  jS(j, "wifi", ws);
   jS(j, "scan", wifiScanInfo);
+  if (cfg.ssid.length()) jS(j, "cred", credentialInfo());
   jS(j, "ip", up ? WiFi.localIP().toString() : (apActive ? WiFi.softAPIP().toString() : String("-")));
   jN(j, "rssi", up ? WiFi.RSSI() : 0);
   jS(j, "rtc", !cfg.rtcOn ? String("disabled") : (rtcFound ? String("found") : String("not found")));
-  jS(j, "video", String(RES[cfg.res].name) + ", " + bpp + " bpp");
+  jS(j, "video", String(RES[cfg.res].name) + ", " + bpp + " bpp" +
+               (enterpriseLimitsBpp(cfg) ? " (limited for WPA2-Enterprise)" : ""));
+  jS(j, "sec", String(sec::keySourceName()) + (sec::adminIsDefault() ? ", DEFAULT ADMIN PASSWORD - change it!" : "") +
+               (secretsOK ? "" : ", stored Wi-Fi password unreadable") +
+               (cfg.ent && cfg.eapNoVerify ? ", RADIUS server certificate NOT validated" : ""));
   jN(j, "heap", ESP.getFreeHeap());
   jEnd(j);
   server.send(200, "application/json", j);
@@ -948,22 +1125,27 @@ void handleSave() {
   n.ent     = server.arg("ent") == "1";
   n.ssid    = server.arg("ssid"); n.ssid.trim();
   if (server.arg("psk").length()) n.psk = server.arg("psk");
-  n.eapId   = server.arg("eapid");
-  n.eapUser = server.arg("eapuser");
+  n.eapId   = server.arg("eapid"); n.eapId.trim();
+  n.eapUser = server.arg("eapuser"); n.eapUser.trim();
   if (server.arg("eappass").length()) n.eapPass = server.arg("eappass");
   n.eapCA   = server.arg("eapca"); n.eapCA.replace("\r", ""); n.eapCA.trim();
+  n.eapNoVerify = server.hasArg("eapnov");
+  n.ttlsP2  = constrain(server.arg("ttlsp2").toInt(), 0, 3);
+  if (n.ent && !n.eapNoVerify && !n.eapCA.length())
+    return sendErr("Paste the RADIUS CA certificate, or tick \'Don\'t validate server certificate\'");
   if (n.eapCA.length()) n.eapCA += "\n";
   String h  = server.arg("host"); h.toLowerCase();
   n.host = "";
   for (unsigned i = 0; i < h.length() && n.host.length() < 31; i++)
     if (isalnum((unsigned char)h[i]) || h[i] == '-') n.host += h[i];
   if (!n.host.length()) n.host = "vgaclock";
-  if (server.arg("admin").length()) n.admin = server.arg("admin");
+  if (server.arg("admin").length()) n.newAdmin = server.arg("admin");
 
   bool reboot = n.res != cfg.res || neededBpp(n) != bpp
              || n.ent != cfg.ent || n.ssid != cfg.ssid || n.psk != cfg.psk
              || n.eapId != cfg.eapId || n.eapUser != cfg.eapUser || n.eapPass != cfg.eapPass || n.eapCA != cfg.eapCA
-             || n.host != cfg.host || n.admin != cfg.admin
+             || n.eapNoVerify != cfg.eapNoVerify || n.ttlsP2 != cfg.ttlsP2
+             || n.host != cfg.host || n.newAdmin.length()
              || n.rtcOn != cfg.rtcOn || n.rtcType != cfg.rtcType || n.sda != cfg.sda || n.scl != cfg.scl;
 
   cfg = n;
@@ -975,6 +1157,7 @@ void handleSave() {
 
 void handleScan() {
   if (!auth()) return;
+  bool apOnly = wifiState == WS_AP;
   int n = WiFi.scanNetworks();
   String j = "[";
   for (int i = 0; i < n; i++) {
@@ -984,6 +1167,7 @@ void handleScan() {
   }
   j += "]";
   WiFi.scanDelete();
+  if (apOnly) WiFi.mode(WIFI_AP);                 // scanning switched the station on
   server.send(200, "application/json", j);
 }
 
@@ -1000,7 +1184,7 @@ void handleSetTime() {
 void handleUpload() {
   HTTPUpload &up = server.upload();
   if (up.status == UPLOAD_FILE_START) {
-    uploadAuth = server.authenticate(ADMIN_USR, cfg.admin.c_str());
+    uploadAuth = sec::checkBasicAuth(server.header("Authorization"), ADMIN_USR);
     uploadOK = uploadAuth;
     if (!uploadAuth) return;
     Serial.printf("Firmware upload: %s\n", up.filename.c_str());
@@ -1030,6 +1214,14 @@ void startServer() {
   server.on("/scan", HTTP_GET, handleScan);
   server.on("/settime", HTTP_POST, handleSetTime);
   server.on("/update", HTTP_POST, handleUploadDone, handleUpload);
+  server.on("/hwkey", HTTP_POST, []() {          // burn the eFuse HMAC key (ESP32-S3), irreversible
+    if (!auth()) return;
+    if (server.arg("confirm") != "BURN") return sendErr("confirmation missing");
+    String err;
+    if (!sec::provisionHwKey(err)) return sendErr(err.c_str());
+    saveSecrets();                                  // re-encrypt with the hardware-derived key
+    server.send(200, "application/json", "{\"ok\":true}");
+  });
   server.on("/reboot", HTTP_POST, []() { if (!auth()) return; server.send(200, "text/plain", "ok"); restartAt = millis() + 500; });
   server.onNotFound([]() { server.sendHeader("Location", "/"); server.send(302); });
   server.begin();
@@ -1037,7 +1229,7 @@ void startServer() {
 
 void startOTA() {
   ArduinoOTA.setHostname(cfg.host.c_str());
-  ArduinoOTA.setPassword(cfg.admin.c_str());
+  ArduinoOTA.setPasswordHash(sec::otaPasswordHash().c_str());   // hash only, never the password
   ArduinoOTA.onStart([]() { stopVideo(); });
   ArduinoOTA.onEnd([]() { Serial.println("OTA done"); });
   ArduinoOTA.onError([](ota_error_t e) { Serial.printf("OTA error %u\n", e); restartAt = millis() + 500; });
@@ -1051,7 +1243,10 @@ void setup() {
   delay(100);
   loadConfig();
 
+  if (cfg.ent) for (auto &p : tlsReserve) p = malloc(17 * 1024);
   startVideo();                 // allocate the frame buffer first, before Wi-Fi fragments the heap
+  if (enterpriseLimitsBpp(cfg) && RES[cfg.res].allow2bpp && (cfg.mode == MODE_ANALOG || cfg.ghost))
+    Serial.println("WPA2-Enterprise: using 1 bpp at this resolution to leave RAM for the TLS handshake");
   relayout();
   renderClock();
 

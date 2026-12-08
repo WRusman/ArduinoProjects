@@ -52,19 +52,23 @@ textarea{height:7em;font:11px monospace}button{background:#fa0;color:#000;border
 </fieldset>
 <fieldset><legend>Wi-Fi</legend>
 <label>Security <select name="ent" id="ent"><option value="0">WPA/WPA2-Personal</option><option value="1">WPA2-Enterprise (PEAP / TTLS)</option></select></label>
-<label>SSID <input type="text" name="ssid" id="ssid" list="nets"><datalist id="nets"></datalist></label>
+<label>SSID <input type="text" name="ssid" id="ssid" list="nets" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"><datalist id="nets"></datalist></label>
 <button type="button" id="scan">Scan</button>
-<div id="pskb"><label>Password <input type="password" name="psk" placeholder="(unchanged)"></label></div>
+<div id="pskb"><label>Password <input type="password" name="psk" class="pw" placeholder="(unchanged)" autocomplete="new-password"></label></div>
 <div id="eapb">
-<label>Outer / anonymous identity <input type="text" name="eapid" id="eapid" placeholder="e.g. anonymous@example.org"></label>
-<label>Username <input type="text" name="eapuser" id="eapuser"></label>
-<label>Password <input type="password" name="eappass" placeholder="(unchanged)"></label>
-<label>CA certificate, PEM (recommended) <textarea name="eapca" id="eapca"></textarea></label>
+<label>Outer / anonymous identity <input type="text" name="eapid" id="eapid" placeholder="empty = same as username" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
+<label>Username (with @realm) <input type="text" name="eapuser" id="eapuser" placeholder="e.g. p123456@rug.nl" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
+<label>Password <input type="password" name="eappass" class="pw" placeholder="(unchanged)" autocomplete="new-password"></label>
+<label>TTLS inner method <select name="ttlsp2" id="ttlsp2"><option value="0">MSCHAPv2</option><option value="1">PAP</option><option value="2">CHAP</option><option value="3">MSCHAP</option></select></label>
+<small>Only used if the server chooses TTLS. PEAP always uses MSCHAPv2.</small>
+<label>CA certificate, PEM <textarea name="eapca" id="eapca"></textarea></label>
+<label><input type="checkbox" name="eapnov" id="eapnov"> Don't validate server certificate (accept any)</label>
+<small id="novwarn" style="color:#e66;display:none">Insecure: a fake access point with the same SSID can capture the MSCHAPv2 exchange and crack it offline to get your password. Use only for testing.</small>
 </div>
 </fieldset>
 <fieldset><legend>System</legend>
 <label>Hostname <input type="text" name="host" id="host"></label>
-<label>Admin password (web UI + OTA) <input type="password" name="admin" placeholder="(unchanged)"></label>
+<label>Admin password (web UI + OTA) <input type="password" name="admin" class="pw" placeholder="(unchanged)" autocomplete="new-password"></label>
 </fieldset>
 <button type="submit">Save</button> <span id="msg"></span>
 </form>
@@ -88,7 +92,9 @@ function vis(){const e=$('ent').value=='1';$('eapb').style.display=e?'':'none';$
 function tzSync(){const o=[...$('tzsel').options].find(o=>o.value&&o.value==$('tz').value);$('tzsel').value=o?o.value:''}
 $('tzsel').innerHTML=TZ.map(t=>`<option value="${esc(t[1])}">${esc(t[0])}</option>`).join('')+'<option value="">Custom…</option>';
 $('tzsel').onchange=()=>{if($('tzsel').value)$('tz').value=$('tzsel').value};
-$('tz').oninput=tzSync;$('ent').onchange=vis;$('mode').onchange=vis;
+$('tz').oninput=tzSync;$('ent').onchange=vis;
+function novVis(){const n=$('eapnov').checked;$('novwarn').style.display=n?'':'none';$('eapca').readOnly=n;$('eapca').style.opacity=n?.4:1}
+$('eapnov').onchange=novVis;$('mode').onchange=vis;
 COLS.forEach(k=>$(k).oninput=()=>showQ(k));
 async function load(){
  const C=await (await fetch('/config.json')).json();
@@ -98,10 +104,12 @@ async function load(){
  for(const k of ['ghost','h24','secs','blink','jump','ntp','rtc'])$(k).checked=C[k];
  COLS.forEach(k=>{$(k).value=C[k];showQ(k)});
  $('ent').value=C.ent?'1':'0';vis();tzSync();
+ $('eapnov').checked=C.eapnov;$('ttlsp2').value=C.ttlsp2;novVis();
 }
+document.querySelectorAll('input.pw').forEach(i=>i.oninput=()=>i.dataset.typed=1);
 $('f').onsubmit=async e=>{e.preventDefault();COLS.forEach(k=>$(k).value=q($(k).value));
  $('msg').textContent='Saving…';
- const j=await (await fetch('/save',{method:'POST',body:new URLSearchParams(new FormData($('f')))})).json();
+ const j=await (await fetch('/save',{method:'POST',body:(()=>{const fd=new FormData($('f'));document.querySelectorAll('input.pw').forEach(i=>{if(!i.dataset.typed)fd.delete(i.name)});return new URLSearchParams(fd)})()})).json();
  $('msg').textContent=j.ok?(j.reboot?'Saved, rebooting…':'Saved'):('Error: '+j.err);
  if(j.ok&&j.reboot)setTimeout(()=>location.reload(),10000)};
 $('scan').onclick=async()=>{$('scan').textContent='Scanning…';const l=await (await fetch('/scan')).json();
@@ -113,6 +121,6 @@ $('up').onclick=()=>{const f=$('fw').files[0];if(!f)return;const d=new FormData(
  x.open('POST','/update');x.send(d)};
 $('rb').onclick=()=>{fetch('/reboot',{method:'POST'});$('msg').textContent='Rebooting…';setTimeout(()=>location.reload(),10000)};
 async function st(){try{const s=await (await fetch('/status')).json();
- $('st').textContent=`Time  ${s.time}  [source: ${s.src}]\nWi-Fi ${s.wifi}  IP ${s.ip}  RSSI ${s.rssi} dBm\nScan  ${s.scan}\nRTC   ${s.rtc}\nVideo ${s.video}   heap ${s.heap} B free`}catch(e){}}
+ $('st').textContent=`Time  ${s.time}  [source: ${s.src}]\nWi-Fi ${s.wifi}  IP ${s.ip}  RSSI ${s.rssi} dBm\n${s.cred?'Login '+s.cred+'\n':''}Scan  ${s.scan}\nRTC   ${s.rtc}\nVideo ${s.video}   heap ${s.heap} B free\nKeys  ${s.sec}`}catch(e){}}
 load();st();setInterval(st,5000);
 </script></body></html>)HTML";
